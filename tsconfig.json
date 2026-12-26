@@ -5,8 +5,9 @@
     "outDir": "out",
     "rootDir": "src",
     "lib": ["ES2022"],
+    "types": ["node"],
     "sourceMap": true,
     "strict": true
   },
   "include": ["src/**/*"]
-}
+} 

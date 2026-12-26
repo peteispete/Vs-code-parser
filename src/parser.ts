@@ -1,19 +1,20 @@
 export type LogLevel = 'FATAL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'UNKNOWN';
 
 export interface StackFrame {
-    raw: string;
-    file?: string;
+    file: string;
     line?: number;
     column?: number;
+    raw: string;
 }
 
 export interface LogEntry {
     lineNumber: number;
-    timestamp?: string;
     level: LogLevel;
     exceptionType?: string;
-    message: string;
+    rawMessage: string;
+    normalizedMessage: string;
     frames: StackFrame[];
+    topFrame?: StackFrame;
 }
 
 export interface CrashGroup {
@@ -23,223 +24,233 @@ export interface CrashGroup {
     sampleMessage: string;
     count: number;
     lineNumbers: number[];
+    frames: StackFrame[];
     topFrame?: StackFrame;
-    score: number;
+    suggestedFix: string;
 }
 
-const LEVEL_WEIGHT: Record<LogLevel, number> = {
-    FATAL: 100,
-    ERROR: 70,
-    WARN: 35,
-    INFO: 10,
-    DEBUG: 5,
-    UNKNOWN: 15,
-};
+const EXPLICIT_LEVEL_REGEXES: Array<{ level: LogLevel; regex: RegExp }> = [
+    { level: 'FATAL', regex: /(?:\[(?:FATAL|CRITICAL|PANIC|CRASH)\]|\b(?:FATAL|CRITICAL|PANIC|CRASH)\b)/i },
+    { level: 'WARN', regex: /(?:\[(?:WARN|WARNING)\]|\b(?:WARN|WARNING)\b)/i },
+    { level: 'ERROR', regex: /(?:\[(?:ERROR|ERR|EXCEPTION)\]|\b(?:ERROR|ERR|EXCEPTION)\b)/i },
+    { level: 'INFO', regex: /(?:\[(?:INFO)\]|\b(?:INFO)\b)/i },
+    { level: 'DEBUG', regex: /(?:\[(?:DEBUG|TRACE)\]|\b(?:DEBUG|TRACE)\b)/i },
+];
 
-function normalizeDynamicTokens(input: string): string {
-    return input
+const FALLBACK_ERROR_REGEX = /\b(FAIL|FAILED|FAILURE|FAULT|UNHANDLED)\b/i;
+
+const STACK_FRAME_REGEXES: RegExp[] = [
+    /\bat\s+(?:.+?\s+)?\(([^():\s]+):(\d+):(\d+)\)/,
+    /\bat\s+([^():\s]+):(\d+):(\d+)/,
+    /File\s+"([^"]+)",\s+line\s+(\d+)/,
+];
+
+const EXCEPTION_REGEX = /\b([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Panic|Crash|Fault))\b/;
+
+function detectLevel(line: string): LogLevel {
+    for (const item of EXPLICIT_LEVEL_REGEXES) {
+        if (item.regex.test(line)) {
+            return item.level;
+        }
+    }
+    if (FALLBACK_ERROR_REGEX.test(line)) {
+        return 'ERROR';
+    }
+    return 'UNKNOWN';
+}
+
+function parseStackFrame(line: string): StackFrame | undefined {
+    const trimmed = line.trim();
+    for (const regex of STACK_FRAME_REGEXES) {
+        const match = trimmed.match(regex);
+        if (match) {
+            return {
+                file: match[1],
+                line: match[2] ? Number(match[2]) : undefined,
+                column: match[3] ? Number(match[3]) : undefined,
+                raw: trimmed,
+            };
+        }
+    }
+    return undefined;
+}
+
+export function normalizeLogMessage(message: string): string {
+    return message
+        .replace(/\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, '<TIMESTAMP>')
+        .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<TIME>')
         .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi, '<UUID>')
-        .replace(/\b0x[0-9a-f]+\b/gi, '<HEX>')
-        .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<TS>')
-        .replace(/(?<=[:/=#])\d+\b/g, '<N>')
-        .replace(/\b\d+(?:\.\d+)?(?:ms|s|MB|KB|GB)\b/gi, '<METRIC>')
+        .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '<IP>')
+        .replace(/0x[0-9a-f]+/gi, '<HEX>')
+        .replace(/(?<![A-Za-z0-9_])[0-9a-f]{12,}(?![A-Za-z0-9_])/gi, '<HEX>')
+        .replace(/_[0-9a-f]+/gi, '_<ID>')
+        .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|m|kb|mb|gb)\b/gi, '<DURATION_OR_SIZE>')
+        .replace(/\b\d+\b/g, '<NUM>')
         .replace(/\s+/g, ' ')
         .trim();
-}
-
-function extractFrame(line: string): StackFrame {
-    const trimmed = line.trim();
-
-    const jsMatch = trimmed.match(/at\s+(?:.+?\s+\()?([^():\s]+):(\d+):(\d+)\)?/);
-    if (jsMatch) {
-        return {
-            raw: trimmed,
-            file: jsMatch[1],
-            line: Number(jsMatch[2]),
-            column: Number(jsMatch[3]),
-        };
-    }
-
-    const pyMatch = trimmed.match(/File\s+"([^"]+)",\s+line\s+(\d+)/);
-    if (pyMatch) {
-        return {
-            raw: trimmed,
-            file: pyMatch[1],
-            line: Number(pyMatch[2]),
-        };
-    }
-
-    const genMatch = trimmed.match(/\(([^():\s]+):(\d+)\)/);
-    if (genMatch) {
-        return {
-            raw: trimmed,
-            file: genMatch[1],
-            line: Number(genMatch[2]),
-        };
-    }
-
-    return { raw: trimmed };
 }
 
 export function parseLogDocument(text: string): LogEntry[] {
     const lines = text.split(/\r?\n/);
     const entries: LogEntry[] = [];
-    let current: LogEntry | null = null;
-
-    const headerRe =
-        /^(?:\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\]?\s+)?\[?(FATAL|ERROR|WARN|WARNING|INFO|DEBUG)\]?[:\s-]+(.*)$/i;
-    const standaloneErrRe =
-        /^(?:Uncaught\s+)?([A-Z][A-Za-z0-9_]*(?:Error|Exception|Panic|Fault)):\s*(.*)$/;
-    const traceLineRe =
-        /^\s+(?:at\s+|File\s+"|Caused by:|Traceback\b|\.{3}\s+\d+\s+more)/;
+    let current: LogEntry | undefined;
 
     for (let i = 0; i < lines.length; i++) {
+        const lineNumber = i + 1;
         const line = lines[i];
         if (!line.trim()) {
             continue;
         }
 
-        const headerMatch = line.match(headerRe);
-        if (headerMatch) {
-            const rawLevel = headerMatch[2].toUpperCase();
-            const level = (rawLevel === 'WARNING' ? 'WARN' : rawLevel) as LogLevel;
-            const rest = headerMatch[3].trim();
-            const errMatch = rest.match(standaloneErrRe);
+        const frame = parseStackFrame(line);
+        const isIndentedOrStack = /^\s+at\s+/i.test(line) || /^\s+File\s+"/i.test(line) || Boolean(frame);
 
-            current = {
-                lineNumber: i + 1,
-                timestamp: headerMatch[1],
-                level,
-                exceptionType: errMatch ? errMatch[1] : undefined,
-                message: errMatch ? errMatch[2].trim() : rest,
-                frames: [],
-            };
-            entries.push(current);
-            continue;
-        }
-
-        if (traceLineRe.test(line)) {
-            if (!current) {
-                current = {
-                    lineNumber: i + 1,
-                    level: 'ERROR',
-                    message: 'Orphan stack trace',
-                    frames: [],
-                };
-                entries.push(current);
-            }
-
-            if (/^\s*Caused by:\s*/i.test(line)) {
-                const causeText = line.replace(/^\s*Caused by:\s*/i, '').trim();
-                const causeErr = causeText.match(standaloneErrRe);
-                if (causeErr) {
-                    current.exceptionType = causeErr[1];
-                    current.message = `${current.message} -> ${causeErr[2].trim()}`;
-                } else {
-                    current.message = `${current.message} -> ${causeText}`;
+        if (isIndentedOrStack && current) {
+            if (frame) {
+                current.frames.push(frame);
+                if (!current.topFrame) {
+                    current.topFrame = frame;
                 }
             }
-
-            current.frames.push(extractFrame(line));
             continue;
         }
 
-        const errOnly = line.trim().match(standaloneErrRe);
-        if (errOnly) {
-            current = {
-                lineNumber: i + 1,
-                level: 'ERROR',
-                exceptionType: errOnly[1],
-                message: errOnly[2].trim(),
-                frames: [],
-            };
-            entries.push(current);
-            continue;
-        }
+        const level = detectLevel(line);
+        const exMatch = line.match(EXCEPTION_REGEX);
+        const exceptionType = exMatch ? exMatch[1] : undefined;
+        const normalizedMessage = normalizeLogMessage(line);
 
-        if (current) {
-            current.message = `${current.message} ${line.trim()}`.trim();
-        }
+        current = {
+            lineNumber,
+            level,
+            exceptionType,
+            rawMessage: line.trim(),
+            normalizedMessage,
+            frames: frame ? [frame] : [],
+            topFrame: frame,
+        };
+        entries.push(current);
     }
 
     return entries;
 }
 
+export function suggestFixForGroup(group: {
+    level: LogLevel;
+    exceptionType?: string;
+    sampleMessage: string;
+    normalizedMessage?: string;
+    topFrame?: StackFrame;
+}): string {
+    const text = `${group.exceptionType ?? ''} ${group.sampleMessage} ${group.normalizedMessage ?? ''}`.toLowerCase();
+
+    if (text.includes('out of memory') || text.includes('heap') || text.includes('oom')) {
+        return 'Stream or process data in smaller batches instead of holding everything in memory, and check for growing arrays, listeners, or caches.';
+    }
+    if (text.includes('maximum call stack size exceeded') || text.includes('rangeerror') || text.includes('stack overflow')) {
+        return 'Check recursive functions for a missing/unreachable base case and guard object serialization or graph traversal with a visited set to catch circular references.';
+    }
+    if (text.includes('failed login') || text.includes('unauthorized') || text.includes('forbidden') || text.includes('auth') || text.includes('token expired')) {
+        return 'Verify token/session expiration, refresh/credential validation, and auth middleware around the failing route or handler.';
+    }
+    if (text.includes('timeout') || text.includes('timed out') || text.includes('econnrefused') || text.includes('enotfound') || text.includes('network')) {
+        return 'Check that the target service or host is reachable, configure a clear timeout with bounded retries/backoff, and inspect network logs.';
+    }
+    if (text.includes('cannot read properties of undefined') || text.includes('cannot read properties of null') || text.includes('nullpointer') || text.includes('undefined')) {
+        return 'Guard against null/undefined values or add optional chaining, and trace where the value first becomes missing.';
+    }
+    if (text.includes('enoent') || text.includes('permission denied') || text.includes('eacces')) {
+        return 'Confirm the target path exists before reading or writing, and check file/folder permissions.';
+    }
+    if (group.topFrame?.file) {
+        return `Inspect ${group.topFrame.file}${group.topFrame.line ? ` around line ${group.topFrame.line}` : ''} to check inputs, assumptions, and error handling.`;
+    }
+    return 'Check the surrounding log lines around the reported line numbers to trace what input or state triggered the issue.';
+}
+
 export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
-    const groups = new Map<string, CrashGroup>();
+    const map = new Map<string, CrashGroup>();
 
     for (const entry of entries) {
-        if (entry.level !== 'ERROR' && entry.level !== 'FATAL' && entry.frames.length === 0) {
+        if (entry.level === 'INFO' || entry.level === 'DEBUG') {
             continue;
         }
 
-        const topFrame = entry.frames.find((f) => Boolean(f.file));
-        const normMsg = normalizeDynamicTokens(entry.message);
-        const frameKey = topFrame ? `${topFrame.file}:${topFrame.line ?? '?'}` : 'no-frame';
-        const signature = `${entry.level}|${entry.exceptionType ?? 'Msg'}|${frameKey}|${normMsg}`;
+        const frameKey = entry.topFrame
+            ? `${entry.topFrame.file}:${entry.topFrame.line ?? 0}`
+            : 'no-frame';
+        const signature = `${entry.level}|${entry.exceptionType ?? 'none'}|${entry.normalizedMessage}|${frameKey}`;
 
-        const existing = groups.get(signature);
+        const existing = map.get(signature);
         if (existing) {
             existing.count += 1;
             existing.lineNumbers.push(entry.lineNumber);
-            existing.score =
-                LEVEL_WEIGHT[existing.level] +
-                existing.count * 12 +
-                (existing.topFrame ? 20 : 0);
+            for (const f of entry.frames) {
+                if (!existing.frames.some((existingFrame) => existingFrame.raw === f.raw)) {
+                    existing.frames.push(f);
+                }
+            }
+            if (!existing.topFrame && entry.topFrame) {
+                existing.topFrame = entry.topFrame;
+                existing.suggestedFix = suggestFixForGroup({
+                    level: existing.level,
+                    exceptionType: existing.exceptionType,
+                    sampleMessage: existing.sampleMessage,
+                    normalizedMessage: entry.normalizedMessage,
+                    topFrame: existing.topFrame,
+                });
+            }
         } else {
-            groups.set(signature, {
+            map.set(signature, {
                 signature,
                 level: entry.level,
                 exceptionType: entry.exceptionType,
-                sampleMessage: entry.message,
+                sampleMessage: entry.rawMessage,
                 count: 1,
                 lineNumbers: [entry.lineNumber],
-                topFrame,
-                score: LEVEL_WEIGHT[entry.level] + 12 + (topFrame ? 20 : 0),
+                frames: [...entry.frames],
+                topFrame: entry.topFrame,
+                suggestedFix: suggestFixForGroup({
+                    level: entry.level,
+                    exceptionType: entry.exceptionType,
+                    sampleMessage: entry.rawMessage,
+                    normalizedMessage: entry.normalizedMessage,
+                    topFrame: entry.topFrame,
+                }),
             });
         }
     }
 
-    return Array.from(groups.values()).sort((a, b) => b.score - a.score);
+    const severityRank: Record<LogLevel, number> = {
+        FATAL: 0,
+        ERROR: 1,
+        WARN: 2,
+        UNKNOWN: 3,
+        INFO: 4,
+        DEBUG: 5,
+    };
+
+    return Array.from(map.values()).sort((a, b) => {
+        const rankDiff = severityRank[a.level] - severityRank[b.level];
+        if (rankDiff !== 0) {
+            return rankDiff;
+        }
+        return b.count - a.count;
+    });
 }
 
 export function formatCrashReport(entries: LogEntry[], groups: CrashGroup[]): string {
-    const counts: Record<LogLevel, number> = {
-        FATAL: 0,
-        ERROR: 0,
-        WARN: 0,
-        INFO: 0,
-        DEBUG: 0,
-        UNKNOWN: 0,
-    };
-    for (const e of entries) {
-        counts[e.level] += 1;
-    }
+    const lines: string[] = [];
+    lines.push('# Log & Crash Analysis Report');
+    lines.push(`Total entries: ${entries.length} | Clusters: ${groups.length}`);
+    lines.push('');
 
-    const lines: string[] = [
-        '# Log & Crash Analysis Report',
-        '',
-        `- **Total Parsed Entries:** ${entries.length}`,
-        `- **FATAL:** ${counts.FATAL} | **ERROR:** ${counts.ERROR} | **WARN:** ${counts.WARN} | **INFO:** ${counts.INFO}`,
-        `- **Unique Crash / Error Clusters:** ${groups.length}`,
-        '',
-    ];
-
-    if (groups.length === 0) {
-        lines.push('No crashes or error clusters detected.');
-        return lines.join('\n');
-    }
-
-    lines.push('## Prioritized Crash Clusters', '');
     groups.forEach((g, idx) => {
-        const loc = g.topFrame
-            ? `${g.topFrame.file}${g.topFrame.line ? `:${g.topFrame.line}` : ''}`
-            : 'No stack frame';
-        const errLabel = g.exceptionType ? ` (${g.exceptionType})` : '';
-        lines.push(`### ${idx + 1}. [${g.level}]${errLabel} — ${g.count}x`);
-        lines.push(`- **Message:** ${g.sampleMessage}`);
-        lines.push(`- **Top Location:** \`${loc}\``);
-        lines.push(`- **Log Lines:** ${g.lineNumbers.slice(0, 8).join(', ')}${g.lineNumbers.length > 8 ? '…' : ''}`);
+        const loc = g.topFrame ? `${g.topFrame.file}${g.topFrame.line ? `:${g.topFrame.line}` : ''}` : 'No stack frame';
+        lines.push(`## #${idx + 1} [${g.level}] (${g.count}x) — ${loc}`);
+        lines.push(g.sampleMessage);
+        lines.push(`Lines: ${g.lineNumbers.join(', ')}`);
+        lines.push(`Suggested fix: ${g.suggestedFix}`);
         lines.push('');
     });
 
