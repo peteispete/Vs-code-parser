@@ -9,6 +9,7 @@ export interface StackFrame {
 
 export interface LogEntry {
     lineNumber: number;
+    timestampMs?: number;
     level: LogLevel;
     exceptionType?: string;
     rawMessage: string;
@@ -27,6 +28,13 @@ export interface CrashGroup {
     frames: StackFrame[];
     topFrame?: StackFrame;
     suggestedFix: string;
+    burstSummary?: string;
+}
+
+export interface AnalyzeOptions {
+    includeInfoAndDebug?: boolean;
+    burstWindowMs?: number;
+    burstThreshold?: number;
 }
 
 const EXPLICIT_LEVEL_REGEXES: Array<{ level: LogLevel; regex: RegExp }> = [
@@ -46,6 +54,17 @@ const STACK_FRAME_REGEXES: RegExp[] = [
 ];
 
 const EXCEPTION_REGEX = /\b([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Panic|Crash|Fault))\b/;
+const ISO_TIMESTAMP_REGEX = /\b(\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b/;
+
+function parseTimestampMs(line: string): number | undefined {
+    const match = line.match(ISO_TIMESTAMP_REGEX);
+    if (!match) {
+        return undefined;
+    }
+    const normalized = match[1].includes('T') ? match[1] : match[1].replace(' ', 'T');
+    const parsed = Date.parse(normalized);
+    return Number.isNaN(parsed) ? undefined : parsed;
+}
 
 function detectLevel(line: string): LogLevel {
     for (const item of EXPLICIT_LEVEL_REGEXES) {
@@ -64,11 +83,15 @@ function parseStackFrame(line: string): StackFrame | undefined {
     for (const regex of STACK_FRAME_REGEXES) {
         const match = trimmed.match(regex);
         if (match) {
+            const file = match[1]?.trim() || '';
+            const lineNum = match[2] ? Number(match[2]) : undefined;
+            const colNum = match[3] ? Number(match[3]) : undefined;
+            const fallbackLabel = file ? `${file}${lineNum ? `:${lineNum}` : ''}` : '';
             return {
-                file: match[1],
-                line: match[2] ? Number(match[2]) : undefined,
-                column: match[3] ? Number(match[3]) : undefined,
-                raw: trimmed,
+                file,
+                line: lineNum,
+                column: colNum,
+                raw: trimmed || fallbackLabel,
             };
         }
     }
@@ -123,6 +146,7 @@ export function parseLogDocument(text: string): LogEntry[] {
 
         current = {
             lineNumber,
+            timestampMs: parseTimestampMs(line),
             level,
             exceptionType,
             rawMessage: line.trim(),
@@ -185,11 +209,42 @@ export function suggestFixForGroup(group: {
     return `Review the log entries (${group.lineNumbers?.slice(0, 5).map((n: number) => `L${n}`).join(', ') || 'surrounding lines'}) to pinpoint the triggering state or payload.`;
 }
 
-export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
+function detectBurstSummary(timestamps: number[], windowMs: number, threshold: number): string | undefined {
+    const safeThreshold = Math.max(2, Math.floor(threshold));
+    const valid = timestamps.filter((t) => Number.isFinite(t)).sort((a, b) => a - b);
+    if (valid.length < safeThreshold) {
+        return undefined;
+    }
+
+    let maxInWindow = 1;
+    let startIdx = 0;
+    for (let endIdx = 0; endIdx < valid.length; endIdx++) {
+        while (valid[endIdx] - valid[startIdx] > windowMs) {
+            startIdx += 1;
+        }
+        const currentCount = endIdx - startIdx + 1;
+        if (currentCount > maxInWindow) {
+            maxInWindow = currentCount;
+        }
+    }
+
+    if (maxInWindow >= safeThreshold) {
+        const seconds = Math.max(1, Math.round(windowMs / 1000));
+        return `Burst: up to ${maxInWindow}x within ${seconds}s`;
+    }
+    return undefined;
+}
+
+export function analyzeCrashGroups(entries: LogEntry[], options: AnalyzeOptions = {}): CrashGroup[] {
+    const includeInfoAndDebug = options.includeInfoAndDebug ?? false;
+    const burstWindowMs = options.burstWindowMs ?? 10_000;
+    const burstThreshold = options.burstThreshold ?? 15;
+
     const map = new Map<string, CrashGroup>();
+    const timestampsBySig = new Map<string, number[]>();
 
     for (const entry of entries) {
-        if (entry.level === 'INFO' || entry.level === 'DEBUG') {
+        if (!includeInfoAndDebug && (entry.level === 'INFO' || entry.level === 'DEBUG')) {
             continue;
         }
 
@@ -198,13 +253,20 @@ export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
             : 'no-frame';
         const signature = `${entry.level}|${entry.exceptionType ?? 'none'}|${entry.normalizedMessage}|${frameKey}`;
 
+        if (entry.timestampMs !== undefined) {
+            const list = timestampsBySig.get(signature) ?? [];
+            list.push(entry.timestampMs);
+            timestampsBySig.set(signature, list);
+        }
+
         const existing = map.get(signature);
         if (existing) {
             existing.count += 1;
             existing.lineNumbers.push(entry.lineNumber);
             for (const f of entry.frames) {
-                if (!existing.frames.some((existingFrame) => existingFrame.raw === f.raw)) {
-                    existing.frames.push(f);
+                const fLabel = f.raw || `${f.file}${f.line ? `:${f.line}` : ''}`;
+                if (!existing.frames.some((existingFrame) => (existingFrame.raw || `${existingFrame.file}${existingFrame.line ? `:${existingFrame.line}` : ''}`) === fLabel)) {
+                    existing.frames.push({ ...f, raw: fLabel });
                 }
             }
             if (!existing.topFrame && entry.topFrame) {
@@ -226,7 +288,10 @@ export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
                 sampleMessage: entry.rawMessage,
                 count: 1,
                 lineNumbers: [entry.lineNumber],
-                frames: [...entry.frames],
+                frames: entry.frames.map((f) => ({
+                    ...f,
+                    raw: f.raw || `${f.file}${f.line ? `:${f.line}` : ''}`,
+                })),
                 topFrame: entry.topFrame,
                 suggestedFix: suggestFixForGroup({
                     level: entry.level,
@@ -249,7 +314,12 @@ export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
         DEBUG: 5,
     };
 
-    return Array.from(map.values()).sort((a, b) => {
+    const groups = Array.from(map.values()).map((group) => ({
+        ...group,
+        burstSummary: detectBurstSummary(timestampsBySig.get(group.signature) ?? [], burstWindowMs, burstThreshold),
+    }));
+
+    return groups.sort((a, b) => {
         const rankDiff = severityRank[a.level] - severityRank[b.level];
         if (rankDiff !== 0) {
             return rankDiff;
@@ -266,10 +336,17 @@ export function formatCrashReport(entries: LogEntry[], groups: CrashGroup[]): st
 
     groups.forEach((g, idx) => {
         const loc = g.topFrame ? `${g.topFrame.file}${g.topFrame.line ? `:${g.topFrame.line}` : ''}` : 'No stack frame';
-        lines.push(`## #${idx + 1} [${g.level}] (${g.count}x) — ${loc}`);
+        const burstTag = g.burstSummary ? ` | ${g.burstSummary}` : '';
+        lines.push(`## #${idx + 1} [${g.level}] (${g.count}x${burstTag}) — ${loc}`);
         lines.push(g.sampleMessage);
         lines.push(`Lines: ${g.lineNumbers.join(', ')}`);
         lines.push(`Suggested fix: ${g.suggestedFix}`);
+        if (g.frames.length > 0) {
+            lines.push('Stack frames:');
+            for (const f of g.frames) {
+                lines.push(`- ${f.raw || `${f.file}${f.line ? `:${f.line}` : ''}`}`);
+            }
+        }
         lines.push('');
     });
 
