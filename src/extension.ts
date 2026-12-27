@@ -10,6 +10,68 @@ function escapeHtml(value: string): string {
         .replace(/"/g, '&quot;');
 }
 
+async function readCodeContext(filePath: string | undefined, lineNumber: number): Promise<string> {
+    if (!filePath) {
+        return '(No source file available in stack trace.)';
+    }
+    try {
+        const folders = vscode.workspace.workspaceFolders;
+        const resolved = path.isAbsolute(filePath)
+            ? filePath
+            : folders && folders.length > 0
+                ? path.join(folders[0].uri.fsPath, filePath)
+                : filePath;
+
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(resolved));
+        const start = Math.max(0, lineNumber - 16);
+        const end = Math.min(doc.lineCount - 1, lineNumber + 15);
+        const snippet: string[] = [];
+        for (let i = start; i <= end; i++) {
+            const marker = i + 1 === lineNumber ? '>' : ' ';
+            snippet.push(`${marker} ${i + 1}: ${doc.lineAt(i).text}`);
+        }
+        return snippet.join('\n');
+    } catch {
+        return `(Could not read ${filePath} from workspace.)`;
+    }
+}
+
+async function askOllamaForFix(
+    errorMessage: string,
+    file: string | undefined,
+    line: number,
+    model = 'gemma4:latest'
+): Promise<string> {
+    const codeContext = await readCodeContext(file, line);
+    const prompt = [
+        'You are a concise debugging assistant. Suggest a specific code fix for the error below.',
+        'Include a short explanation and a minimal code snippet.',
+        '',
+        `Error: ${errorMessage}`,
+        `Location: ${file ?? 'unknown'}:${line}`,
+        '',
+        'Code context:',
+        codeContext,
+    ].join('\n');
+
+    const response = await fetch('http://localhost:11434/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            model,
+            prompt,
+            stream: false,
+        }),
+    });
+
+    if (!response.ok) {
+        throw new Error(`Ollama returned HTTP ${response.status}`);
+    }
+
+    const data = (await response.json()) as { response?: string };
+    return data.response?.trim() || 'Ollama returned an empty response.';
+}
+
 function buildReportHtml(entries: LogEntry[], groups: CrashGroup[], markdownReport: string): string {
     const counts: Record<string, number> = {
         FATAL: 0,
@@ -41,6 +103,8 @@ function buildReportHtml(entries: LogEntry[], groups: CrashGroup[], markdownRepo
                 ? `<button class="jump-btn" data-file="${escapeHtml(file)}" data-line="${line}">Jump to ${escapeHtml(locText)}</button>`
                 : `<span class="no-loc">No stack frame</span>`;
 
+            const ollamaControl = `<button class="ollama-btn" data-idx="${idx}" data-msg="${escapeHtml(g.sampleMessage)}" data-file="${escapeHtml(file)}" data-line="${line}">AI Code Fix (Ollama)</button>`;
+
             const framesHtml = g.frames.length > 0
                 ? `<details class="trace"><summary>Stack frames (${g.frames.length})</summary><ul>${g.frames
                     .map((f) => {
@@ -55,11 +119,15 @@ function buildReportHtml(entries: LogEntry[], groups: CrashGroup[], markdownRepo
             <div class="card" data-level="${escapeHtml(g.level)}" data-search="${escapeHtml(`${g.level} ${g.exceptionType ?? ''} ${g.sampleMessage} ${g.suggestedFix} ${locText}`.toLowerCase())}">
                 <div class="card-header">
                     <span>#${idx + 1} [${escapeHtml(g.level)}]${errLabel} — ${g.count}x</span>
-                    ${jumpControl}
+                    <div class="card-actions">
+                        ${ollamaControl}
+                        ${jumpControl}
+                    </div>
                 </div>
                 <div class="msg">${escapeHtml(g.sampleMessage)}</div>
                 <div class="meta">Log lines: ${lineButtons}${extraLines}</div>
                 <div class="fix"><strong>Suggested fix:</strong> ${escapeHtml(g.suggestedFix)}</div>
+                <div id="ollama-out-${idx}" class="ollama-out" style="display:none;"></div>
                 ${framesHtml}
             </div>`;
         })
@@ -76,11 +144,13 @@ function buildReportHtml(entries: LogEntry[], groups: CrashGroup[], markdownRepo
     .summary { margin-bottom: 14px; padding: 10px 12px; border: 1px solid var(--vscode-widget-border); border-radius: 6px; }
     .card { border: 1px solid var(--vscode-widget-border); border-radius: 6px; padding: 12px; margin-bottom: 10px; }
     .card-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-weight: bold; margin-bottom: 6px; }
+    .card-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     .msg { margin-bottom: 6px; word-break: break-word; }
     .meta, .no-loc, .muted { font-size: 0.85em; opacity: 0.85; }
     .fix { margin-top: 8px; padding: 8px 10px; border-left: 3px solid var(--vscode-textLink-foreground); background: var(--vscode-editor-inactiveSelectionBackground); border-radius: 4px; font-size: 0.92em; }
-    .jump-btn, .action-btn, .filter-btn { cursor: pointer; padding: 4px 10px; border: none; border-radius: 4px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-    .jump-btn:hover, .action-btn:hover, .filter-btn:hover { background: var(--vscode-button-hoverBackground); }
+    .ollama-out { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--vscode-widget-border); border-radius: 4px; white-space: pre-wrap; font-family: var(--vscode-editor-font-family); font-size: 0.88em; background: var(--vscode-textBlockQuote-background); }
+    .jump-btn, .ollama-btn, .action-btn, .filter-btn { cursor: pointer; padding: 4px 10px; border: none; border-radius: 4px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+    .jump-btn:hover, .ollama-btn:hover, .action-btn:hover, .filter-btn:hover { background: var(--vscode-button-hoverBackground); }
     .filter-btn.active { outline: 2px solid var(--vscode-focusBorder); }
     .line-btn, .frame-btn { cursor: pointer; background: transparent; border: 1px solid var(--vscode-widget-border); color: var(--vscode-textLink-foreground); border-radius: 4px; padding: 1px 6px; font-size: 0.82em; text-align: left; }
     .frame-btn { border: none; padding: 2px 4px; }
@@ -172,6 +242,35 @@ function buildReportHtml(entries: LogEntry[], groups: CrashGroup[], markdownRepo
             vscode.postMessage({ type: 'copyMarkdown', content: markdownText });
         });
 
+        document.querySelectorAll('.ollama-btn').forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const idx = btn.getAttribute('data-idx');
+                const out = document.getElementById('ollama-out-' + idx);
+                if (out) {
+                    out.style.display = 'block';
+                    out.textContent = 'Asking Ollama for a code fix...';
+                }
+                vscode.postMessage({
+                    type: 'askOllama',
+                    idx,
+                    message: btn.getAttribute('data-msg'),
+                    file: btn.getAttribute('data-file'),
+                    line: Number(btn.getAttribute('data-line') || '1')
+                });
+            });
+        });
+
+        window.addEventListener('message', (event) => {
+            const msg = event.data;
+            if (msg?.type === 'ollamaResult') {
+                const out = document.getElementById('ollama-out-' + msg.idx);
+                if (out) {
+                    out.style.display = 'block';
+                    out.textContent = msg.text;
+                }
+            }
+        });
+
         document.querySelectorAll('.jump-btn, .frame-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
                 vscode.postMessage({
@@ -260,6 +359,22 @@ export function activate(context: vscode.ExtensionContext) {
                 } catch (err) {
                     const detail = err instanceof Error ? err.message : String(err);
                     vscode.window.showErrorMessage(`Could not jump to log line: ${detail}`);
+                }
+            } else if (msg?.type === 'askOllama') {
+                try {
+                    const fix = await askOllamaForFix(
+                        String(msg.message ?? ''),
+                        typeof msg.file === 'string' && msg.file ? msg.file : undefined,
+                        Number(msg.line) || 1
+                    );
+                    panel.webview.postMessage({ type: 'ollamaResult', idx: msg.idx, text: fix });
+                } catch (err) {
+                    const detail = err instanceof Error ? err.message : String(err);
+                    panel.webview.postMessage({
+                        type: 'ollamaResult',
+                        idx: msg.idx,
+                        text: `Could not reach Ollama at localhost:11434 (${detail}). Make sure Ollama is running.`,
+                    });
                 }
             } else if (msg?.type === 'copyMarkdown' && typeof msg.content === 'string') {
                 await vscode.env.clipboard.writeText(msg.content);

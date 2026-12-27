@@ -81,7 +81,8 @@ export function normalizeLogMessage(message: string): string {
         .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<TIME>')
         .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi, '<UUID>')
         .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '<IP>')
-        .replace(/0x[0-9a-f]+/gi, '<HEX>')
+        .replace(/\b(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\b/gi, '<IP>')
+        .replace(/0x[0-9a-f]+[a-z0-9_]*/gi, '<HEX>')
         .replace(/(?<![A-Za-z0-9_])[0-9a-f]{12,}(?![A-Za-z0-9_])/gi, '<HEX>')
         .replace(/_[0-9a-f]+/gi, '_<ID>')
         .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|m|kb|mb|gb)\b/gi, '<DURATION_OR_SIZE>')
@@ -141,31 +142,47 @@ export function suggestFixForGroup(group: {
     sampleMessage: string;
     normalizedMessage?: string;
     topFrame?: StackFrame;
+    lineNumbers?: number[];
 }): string {
     const text = `${group.exceptionType ?? ''} ${group.sampleMessage} ${group.normalizedMessage ?? ''}`.toLowerCase();
+    const loc = group.topFrame?.file
+        ? `${group.topFrame.file}${group.topFrame.line ? `:${group.topFrame.line}` : ''}`
+        : undefined;
 
     if (text.includes('out of memory') || text.includes('heap') || text.includes('oom')) {
-        return 'Stream or process data in smaller batches instead of holding everything in memory, and check for growing arrays, listeners, or caches.';
+        return `Stream or chunk incoming data in bounded windows${loc ? ` in ${loc}` : ''}, avoid accumulating full payloads in memory, and verify caches, buffers, and event listeners are released.`;
     }
     if (text.includes('maximum call stack size exceeded') || text.includes('rangeerror') || text.includes('stack overflow')) {
-        return 'Check recursive functions for a missing/unreachable base case and guard object serialization or graph traversal with a visited set to catch circular references.';
+        return `Add a depth limit or explicit base case${loc ? ` in ${loc}` : ''}, and track visited object references (e.g., a WeakSet/Set) to prevent infinite recursion on deep or circular structures.`;
     }
-    if (text.includes('failed login') || text.includes('unauthorized') || text.includes('forbidden') || text.includes('auth') || text.includes('token expired')) {
-        return 'Verify token/session expiration, refresh/credential validation, and auth middleware around the failing route or handler.';
+    if (text.includes('shape mismatch') || text.includes('valueerror') || text.includes('dimension')) {
+        return `Validate input tensor/array shapes and feature dimensions${loc ? ` before ${loc}` : ''} (or add a projection/reshape step) so upstream batch sizes and hidden widths match model expectations.`;
     }
-    if (text.includes('timeout') || text.includes('timed out') || text.includes('econnrefused') || text.includes('enotfound') || text.includes('network')) {
-        return 'Check that the target service or host is reachable, configure a clear timeout with bounded retries/backoff, and inspect network logs.';
+    if (text.includes('failed login') || text.includes('unauthorized') || text.includes('forbidden') || text.includes('auth') || text.includes('token_expired') || text.includes('token expired')) {
+        return `Check token/session TTLs and clock skew${loc ? ` in ${loc}` : ''}, ensure expired tokens trigger a clean refresh or re-auth flow, and avoid logging noisy auth failures at elevated severity.`;
+    }
+    if (text.includes('timeout') || text.includes('timed out') || text.includes('etimedout') || text.includes('econnrefused') || text.includes('enotfound') || text.includes('network')) {
+        return `Verify host/port reachability and firewall rules${loc ? ` for ${loc}` : ''}, tune connection/request timeouts, and retry transient failures with exponential backoff and jitter.`;
     }
     if (text.includes('cannot read properties of undefined') || text.includes('cannot read properties of null') || text.includes('nullpointer') || text.includes('undefined')) {
-        return 'Guard against null/undefined values or add optional chaining, and trace where the value first becomes missing.';
+        return `Validate or default missing fields before property access${loc ? ` in ${loc}` : ''}, use optional chaining/nullish coalescing, and trace upstream where the object becomes undefined/null.`;
     }
-    if (text.includes('enoent') || text.includes('permission denied') || text.includes('eacces')) {
-        return 'Confirm the target path exists before reading or writing, and check file/folder permissions.';
+    if (text.includes('enoent')) {
+        return `Ensure parent directories and temp/chunk files exist before opening or reading${loc ? ` in ${loc}` : ''}, and clean up or handle race conditions when files expire or move.`;
     }
-    if (group.topFrame?.file) {
-        return `Inspect ${group.topFrame.file}${group.topFrame.line ? ` around line ${group.topFrame.line}` : ''} to check inputs, assumptions, and error handling.`;
+    if (text.includes('eacces') || text.includes('permission denied')) {
+        return `Check filesystem ownership and permissions (chmod/chown) on the target directory and files${loc ? ` used by ${loc}` : ''}, and confirm the service user has write/unlink rights.`;
     }
-    return 'Check the surrounding log lines around the reported line numbers to trace what input or state triggered the issue.';
+    if (text.includes('backlog') || text.includes('queue') || text.includes('oldestage')) {
+        return 'Scale worker concurrency or batch throughput for the slow queue, inspect downstream bottlenecks causing age buildup, and set alerts on sustained backlog growth.';
+    }
+    if (group.level === 'UNKNOWN' || text.includes('unlabeled') || text.includes('without severity')) {
+        return 'Include an explicit log severity level (INFO/WARN/ERROR/FATAL) and structured fields in emitter output so log parsers and alerting rules classify it accurately.';
+    }
+    if (loc) {
+        return `Inspect ${loc} to validate input invariants, handle edge cases explicitly, and propagate contextual errors.`;
+    }
+    return `Review the log entries (${group.lineNumbers?.slice(0, 5).map((n: number) => `L${n}`).join(', ') || 'surrounding lines'}) to pinpoint the triggering state or payload.`;
 }
 
 export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
@@ -198,6 +215,7 @@ export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
                     sampleMessage: existing.sampleMessage,
                     normalizedMessage: entry.normalizedMessage,
                     topFrame: existing.topFrame,
+                    lineNumbers: existing.lineNumbers,
                 });
             }
         } else {
@@ -216,6 +234,7 @@ export function analyzeCrashGroups(entries: LogEntry[]): CrashGroup[] {
                     sampleMessage: entry.rawMessage,
                     normalizedMessage: entry.normalizedMessage,
                     topFrame: entry.topFrame,
+                    lineNumbers: [entry.lineNumber],
                 }),
             });
         }
