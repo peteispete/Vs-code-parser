@@ -63,7 +63,6 @@ async function readCodeContext(filePath, lineNumber) {
     }
 }
 async function streamOllamaFix(errorMessage, file, line, model, onChunk) {
-    console.log('[logCrashParser] reading context for', file, line);
     const codeContext = await readCodeContext(file, line);
     const shortError = errorMessage.slice(0, 500);
     const prompt = [
@@ -77,7 +76,6 @@ async function streamOllamaFix(errorMessage, file, line, model, onChunk) {
         codeContext,
     ].join('\n');
     onChunk(`Contacting Ollama (${model})...`);
-    console.log('[logCrashParser] calling Ollama /api/generate with model', model);
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 120_000);
     try {
@@ -92,7 +90,6 @@ async function streamOllamaFix(errorMessage, file, line, model, onChunk) {
                 think: false,
             }),
         });
-        console.log('[logCrashParser] Ollama response status', response.status);
         if (!response.ok) {
             const errBody = await response.text().catch(() => '');
             throw new Error(`HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 200)}` : ''}`);
@@ -112,7 +109,13 @@ async function streamOllamaFix(errorMessage, file, line, model, onChunk) {
         let answerText = '';
         let thinkingText = '';
         let receivedAnyChunk = false;
-        const publishCurrent = () => {
+        let lastEmitTime = 0;
+        const publishCurrent = (force = false) => {
+            const now = Date.now();
+            if (!force && now - lastEmitTime < 60) {
+                return;
+            }
+            lastEmitTime = now;
             if (answerText.trim().length > 0) {
                 onChunk(answerText);
             }
@@ -147,7 +150,7 @@ async function streamOllamaFix(errorMessage, file, line, model, onChunk) {
                 else if (parsed.thinking) {
                     thinkingText += parsed.thinking;
                 }
-                publishCurrent();
+                publishCurrent(false);
             }
         }
         if (buffer.trim()) {
@@ -256,11 +259,11 @@ function buildReportHtml(entries, groups, markdownReport, includeInfoAndDebug, b
     .card-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-weight: bold; margin-bottom: 6px; }
     .card-header > span { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
     .card-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-    .msg { margin-bottom: 6px; word-break: break-word; }
+    .msg { margin-bottom: 6px; overflow-wrap: anywhere; }
     .meta, .no-loc, .muted { font-size: 0.85em; opacity: 0.85; }
     .burst-badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 0.78em; font-weight: normal; white-space: nowrap; background: var(--vscode-editorWarning-background, rgba(255, 180, 0, 0.2)); border: 1px solid var(--vscode-editorWarning-foreground, #cca700); }
     .fix { margin-top: 8px; padding: 8px 10px; border-left: 3px solid var(--vscode-textLink-foreground); background: var(--vscode-editor-inactiveSelectionBackground); border-radius: 4px; font-size: 0.92em; }
-    .ollama-out { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--vscode-widget-border); border-radius: 4px; white-space: pre-wrap; font-family: var(--vscode-editor-font-family); font-size: 0.88em; background: var(--vscode-textBlockQuote-background); }
+    .ollama-out { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--vscode-widget-border); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow-y: auto; font-family: var(--vscode-editor-font-family); font-size: 0.88em; background: var(--vscode-textBlockQuote-background); }
     .jump-btn, .ollama-btn, .action-btn, .filter-btn { cursor: pointer; padding: 4px 10px; border: none; border-radius: 4px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
     .jump-btn:hover, .ollama-btn:hover, .action-btn:hover, .filter-btn:hover { background: var(--vscode-button-hoverBackground); }
     .filter-btn.active { outline: 2px solid var(--vscode-focusBorder); }
@@ -575,12 +578,6 @@ function activate(context) {
                 });
             }
             else if (msg?.type === 'askOllama') {
-                console.log('[logCrashParser] askOllama received', {
-                    idx: msg.idx,
-                    model: msg.model,
-                    file: msg.file,
-                    line: msg.line,
-                });
                 const modelToUse = typeof msg.model === 'string' && msg.model ? msg.model : selectedModel;
                 try {
                     const fix = await streamOllamaFix(String(msg.message ?? ''), typeof msg.file === 'string' && msg.file ? msg.file : undefined, Number(msg.line) || 1, modelToUse, (partialText) => {

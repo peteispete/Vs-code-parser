@@ -121,14 +121,8 @@ async function streamOllamaFix(
         let answerText = '';
         let thinkingText = '';
         let receivedAnyChunk = false;
-        let lastEmitTime = 0;
 
-        const publishCurrent = (force = false) => {
-            const now = Date.now();
-            if (!force && now - lastEmitTime < 60) {
-                return;
-            }
-            lastEmitTime = now;
+        const publishCurrent = () => {
             if (answerText.trim().length > 0) {
                 onChunk(answerText);
             } else if (thinkingText.trim().length > 0) {
@@ -167,7 +161,7 @@ async function streamOllamaFix(
                 } else if (parsed.thinking) {
                     thinkingText += parsed.thinking;
                 }
-                publishCurrent(false);
+                publishCurrent();
             }
         }
 
